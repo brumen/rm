@@ -34,6 +34,8 @@ pub(crate) struct PricedTrade<T> {
 
 #[derive(Debug)]
 pub(crate) struct PortfolioUpdate<T, MT> {
+    // portfolio updates are ordered by sequence numbers, so a new
+    //  computation of the portfolio update increases the sequence.
     pub sequence: u64,
     pub market: Arc<MT>,
     pub metrics: Vec<PricingMetric>,
