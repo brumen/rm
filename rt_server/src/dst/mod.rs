@@ -1,0 +1,15 @@
+//! Deterministic substitutes for external services used by simulation tests.
+//!
+//! The harness owns a [`Broker`] and explicitly orders every operation and clock
+//! advance. No broker operation starts tasks, sleeps, reads a clock, or uses RNG.
+//! See `dst/README.md` for the modeled Kafka semantics and integration boundary.
+
+mod broker;
+
+pub use broker::{
+    Broker, BrokerError, ConsumerConfig, ConsumerId, Location, OffsetReset, Record, SendFault,
+    SendRecord, Tick,
+};
+
+#[cfg(test)]
+mod tests;

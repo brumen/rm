@@ -432,3 +432,7 @@ impl TradeReduce for TradeTypes {
         trade.clone() // TODO: FIX THIS LATER, WITHOUT CLONE
     }
 }
+
+#[cfg(test)]
+#[path = "trade_letf_tests.rs"]
+mod tests;
