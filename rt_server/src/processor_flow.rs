@@ -358,6 +358,7 @@ where
                         .collect()
                 }
             };
+            // send a message to myself that pricing was completed.
             let _ = actor.send_message(ProcessorMessage::PricingDone(PricingCompletion {
                 epoch,
                 outcomes,
@@ -393,6 +394,7 @@ where
                 .collect(),
             Instant::now(),
         );
+        // missing - trades in the current priced state that are missing from the update (CHECK).
         let missing: Vec<_> = state
             .priced
             .iter()
@@ -404,13 +406,16 @@ where
             })
             .map(|(_, p)| p.event.clone())
             .collect();
+        // which trades the local trades are ahead of.
         state.local_ahead = missing.iter().map(|e| e.id.clone()).collect();
+        // we accept the updated pricing in the current portfolio if we are less that NTP_ALLOW_BEHIND.
         if self.role == Role::Current && missing.len() >= NTP_ALLOW_BEHIND {
             debug!(processor=%self.processor_name, missing=missing.len(), "Portfolio rejected; adaptive pacing will let upstream catch up");
             return;
         }
         // Cancel obsolete work. Its input events remain pending until a matching
         // result or a newer successful snapshot covers them.
+        // did the market change?
         let market_changed = state
             .market
             .as_ref()

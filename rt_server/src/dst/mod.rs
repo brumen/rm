@@ -5,11 +5,10 @@
 //! See `dst/README.md` for the modeled Kafka semantics and integration boundary.
 
 mod broker;
+mod market_generator;
 
 pub use broker::{
     Broker, BrokerError, ConsumerConfig, ConsumerId, Location, OffsetReset, Record, SendFault,
     SendRecord, Tick,
 };
-
-#[cfg(test)]
-mod tests;
+pub use market_generator::{GeneratorError, LetfGeneratorConfig, LetfMarketGenerator, StockConfig};

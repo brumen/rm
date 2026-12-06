@@ -66,6 +66,7 @@ impl PortfolioReporter {
         self.record_with_throttle(market, phase, portfolio, None);
     }
 
+    // records the portfolio, but also includes the throttle.
     pub(crate) fn record_with_throttle(
         &self,
         market: Option<&str>,

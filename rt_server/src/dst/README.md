@@ -114,14 +114,86 @@ From `rt_server`:
 cargo test --lib dst::
 ```
 
-The broker uses only the standard library, so it can also be tested without
-building the server or native Kafka dependencies, from `rt_server/src`:
+The broker uses only the standard library, so it can also be tested on its own
+without building the generator, server, or native Kafka dependencies, from
+`rt_server/src`:
 
 ```sh
-rustc --edition=2021 --test dst/mod.rs -o /tmp/rt-server-dst-tests
+rustc --edition=2021 --test dst/broker.rs -o /tmp/rt-server-dst-tests
 /tmp/rt-server-dst-tests
 ```
 
 Tests cover a 10,000-record backlog with independent listeners, restart and
 admission offsets, partition routing/order, byte preservation, failure recovery,
 virtual time, validation, and identical replay from a fresh run or checkpoint.
+
+## Two-stock market and trade generator
+
+`LetfMarketGenerator` is the DST counterpart of
+`services/letf/letf_market_service.py` and the LETF position generator in
+`services/letf/trade_service.py`. Defaults are AAPL at 50 and NVDA at 55, a price
+floor of 10, unit price volatility, beta 2, quantities between 0 and 100, and
+numeric trade IDs 5, 10, 15, etc. Configure the two stocks, topics, seed, and
+simulation parameters through `LetfGeneratorConfig`.
+
+```rust
+use rt_server::dst::{Broker, LetfGeneratorConfig, LetfMarketGenerator};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = LetfGeneratorConfig { seed: 42, ..Default::default() };
+    let mut broker = Broker::new();
+    broker.create_topic(&config.market_topic, 1)?;
+    broker.create_topic(&config.positions_topic, 1)?;
+    // Subscribe the harness's consumers here, before the first publication.
+    let mut generator = LetfMarketGenerator::new(config)?;
+
+    for _ in 0..100 {
+        // One call publishes one stock; two calls update both AAPL and NVDA.
+        generator.publish_market_update(&mut broker)?;
+        generator.publish_market_update(&mut broker)?;
+        // Optional: generate a LETF position for each stock on these quotes.
+        generator.publish_trade(&mut broker)?;
+        generator.publish_trade(&mut broker)?;
+        broker.advance(1)?;
+    }
+    assert_eq!(broker.records("letf.mkt_raw", 0)?.len(), 200);
+    assert_eq!(broker.records("letf.positions", 0)?.len(), 200);
+    Ok(())
+}
+```
+
+Quotes go to `letf.mkt_raw` as JSON tuples such as `[{"Stock":"AAPL"},50.0]`,
+keyed by symbol. Positions go to `letf.positions` as the existing
+`{"LETF":{...}}` JSON representation, keyed by trade ID. Trade basis captures the
+stock's latest acknowledged quote, or its initial price before the first quote,
+instead of the Python producer's hard-coded 30. This makes new positions start
+with zero PV when priced on their creation quotes. No perpetual-swap quotes or
+positions are emitted.
+
+Both streams alternate between the two stocks. The first two quote calls publish
+the initial prices; each later call moves that stock's price and applies the
+floor. The fixed SplitMix64 RNG uses a sum of twelve uniforms for mean-zero,
+unit-variance, approximately normal moves (bounded by ±6 before scaling).
+It reproduces a seeded simulation, **not NumPy's exact Gaussian paths**. Separate
+RNG streams ensure that changing trade frequency does not change the stock price
+path. No dependencies have been added; serialization uses the server's existing
+Rust market/trade types and `serde_json`.
+
+The generator never advances time, starts threads, or sleeps. Call its methods
+and `broker.advance()` in the order chosen by the harness. Topics must already
+exist. Each operation publishes a single message, so a harness can inject faults
+between the two stock updates. A delay acknowledges immediately and uses the
+broker's visibility clock; acknowledgement does not mean a consumer has applied
+the quote yet.
+
+Failed sends do not advance RNG, stock selection, or trade IDs. A failed trade's
+exact bytes and basis remain pending even if quotes change before retry.
+`LoseAck` may therefore produce duplicate identical payloads when retried, as
+expected for an uncertain application send. The generator does not retry or
+discard errors automatically. Clone **both** the generator and broker to retain
+pending messages, RNG, prices, faults, and virtual time in a checkpoint.
+
+Run all DST tests with `cargo test --lib dst::`, or just the generator tests with
+`cargo test --lib dst::market_generator::tests`. Tests cover both stock streams,
+configuration, seeded replay, checkpoints, the floor, failed sends, delayed
+delivery, and pricing generated messages with the real LETF trade implementation.
