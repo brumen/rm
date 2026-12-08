@@ -30,6 +30,8 @@ letf_market_producer = LETFMarketProducer(
     stocks=[
         "AAPL",
         "NVDA",
+        "GOOG",
+        "MSFT",
     ],
     server_port_topic=(KAFKA_HOST, KAFKA_PORT, MKT_TOPIC),
 )
