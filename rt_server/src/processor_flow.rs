@@ -332,8 +332,10 @@ where
         events: Vec<Arc<TradeEvent<T>>>,
     ) {
         let Some(market) = state.market.clone() else {
+            debug!("No market for pricing. Ignoring.");
             return;
         };
+        info!("Pricing trades: {}", events.len());
         let metrics = state.metrics.clone();
         let style = self.pricing_mode.clone();
         let epoch = state.epoch;
