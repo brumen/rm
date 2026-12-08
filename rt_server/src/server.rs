@@ -25,7 +25,7 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-// this returns only the inner most span, and not other spans.
+// Show the innermost span and retain the owning processor's identity.
 struct InnermostSpanFormat;
 
 impl<S, N> FormatEvent<S, N> for InnermostSpanFormat
@@ -68,6 +68,16 @@ where
         )?;
 
         if let Some(span) = ctx.parent_span() {
+            if span.name() != "processor" {
+                if let Some(processor) = span.scope().find(|span| span.name() == "processor") {
+                    let extensions = processor.extensions();
+                    if let Some(fields) = extensions.get::<FormattedFields<N>>() {
+                        if !fields.is_empty() {
+                            write!(writer, "{fields}: ")?;
+                        }
+                    }
+                }
+            }
             write!(writer, "{bold}{}{reset}", span.name())?;
 
             let extensions = span.extensions();
@@ -270,4 +280,79 @@ fn init_letf() -> (
     let all_markets = Arc::new(all_markets::AllMarkets::<Arc<LETFMarketType>>::new()); // how many in-between markets there are.
 
     (initial_trades, all_markets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use tracing::Instrument;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tracing_retains_processor_through_nested_spans_and_spawned_tasks() {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .event_format(InnermostSpanFormat)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                for name in ["risk_current", "risk_new"] {
+                    async {
+                        info!("handling");
+                        tokio::spawn(
+                            async {
+                                async { info!("priced") }
+                                    .instrument(tracing::info_span!("compute_metric"))
+                                    .await;
+                            }
+                            .in_current_span(),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    .instrument(tracing::info_span!(parent: None, "processor", processor = name))
+                    .await;
+                }
+                info!("outside processor");
+            });
+        });
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        for name in ["risk_current", "risk_new"] {
+            assert!(
+                output.contains(&format!("processor{{processor=\"{name}\"}}: handling")),
+                "{output}"
+            );
+            assert!(
+                output.contains(&format!("processor=\"{name}\": compute_metric: priced")),
+                "{output}"
+            );
+        }
+        let outside = output
+            .lines()
+            .find(|line| line.contains("outside processor"))
+            .unwrap();
+        assert!(!outside.contains("processor="), "{outside}");
+    }
 }

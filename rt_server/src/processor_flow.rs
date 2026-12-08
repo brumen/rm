@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 use crate::all_markets::AllMarkets;
 use crate::market::MarketTypeT;
@@ -339,32 +339,35 @@ where
         let epoch = state.epoch;
         let timeout = self.config.worker_timeout;
         let actor = myself.clone();
-        state.worker = Some(Task(tokio::spawn(async move {
-            let start = Instant::now();
-            let fallback = events.clone();
-            let job = std::panic::AssertUnwindSafe(price_batch(events, metrics, market, style))
-                .catch_unwind();
-            let outcomes = match tokio::time::timeout(timeout, job).await {
-                Ok(Ok(outcomes)) => outcomes,
-                result => {
-                    let reason = if result.is_err() {
-                        "Pricing timed out"
-                    } else {
-                        "Pricing worker panicked"
-                    };
-                    fallback
-                        .into_iter()
-                        .map(|e| (e, Err(reason.to_string())))
-                        .collect()
-                }
-            };
-            // send a message to myself that pricing was completed.
-            let _ = actor.send_message(ProcessorMessage::PricingDone(PricingCompletion {
-                epoch,
-                outcomes,
-                elapsed: start.elapsed(),
-            }));
-        })));
+        state.worker = Some(Task(tokio::spawn(
+            async move {
+                let start = Instant::now();
+                let fallback = events.clone();
+                let job = std::panic::AssertUnwindSafe(price_batch(events, metrics, market, style))
+                    .catch_unwind();
+                let outcomes = match tokio::time::timeout(timeout, job).await {
+                    Ok(Ok(outcomes)) => outcomes,
+                    result => {
+                        let reason = if result.is_err() {
+                            "Pricing timed out"
+                        } else {
+                            "Pricing worker panicked"
+                        };
+                        fallback
+                            .into_iter()
+                            .map(|e| (e, Err(reason.to_string())))
+                            .collect()
+                    }
+                };
+                // send a message to myself that pricing was completed.
+                let _ = actor.send_message(ProcessorMessage::PricingDone(PricingCompletion {
+                    epoch,
+                    outcomes,
+                    elapsed: start.elapsed(),
+                }));
+            }
+            .in_current_span(),
+        )));
     }
     /// Evaluate an upstream portfolio for the Middle or Current role.
     ///
@@ -537,20 +540,24 @@ where
             let actor = myself.clone();
             let timeout = self.config.worker_timeout;
             state.dirty = false;
-            state.publishing = Some(Task(tokio::spawn(async move {
-                let start = Instant::now();
-                let job = std::panic::AssertUnwindSafe(publisher.publish(portfolio)).catch_unwind();
-                let result = match tokio::time::timeout(timeout, job).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err("Publisher panicked".into()),
-                    Err(_) => Err("Publisher timed out".into()),
-                };
-                let _ = actor.send_message(ProcessorMessage::PublishDone {
-                    sequence,
-                    elapsed: start.elapsed(),
-                    result,
-                });
-            })));
+            state.publishing = Some(Task(tokio::spawn(
+                async move {
+                    let start = Instant::now();
+                    let job =
+                        std::panic::AssertUnwindSafe(publisher.publish(portfolio)).catch_unwind();
+                    let result = match tokio::time::timeout(timeout, job).await {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(_)) => Err("Publisher panicked".into()),
+                        Err(_) => Err("Publisher timed out".into()),
+                    };
+                    let _ = actor.send_message(ProcessorMessage::PublishDone {
+                        sequence,
+                        elapsed: start.elapsed(),
+                        result,
+                    });
+                }
+                .in_current_span(),
+            )));
         } else {
             state.dirty = false;
         }
@@ -697,6 +704,7 @@ where
     type Arguments = ();
     /// Initialize empty portfolio state, worker slots and performance estimates.
     /// Pricing becomes eligible after metrics and a market have been supplied.
+    #[tracing::instrument(name = "processor", parent = None, skip_all, fields(processor = %self.processor_name))]
     async fn pre_start(
         &self,
         _: ActorRef<Self::Msg>,
@@ -743,6 +751,9 @@ where
     /// time; `PublishDone` records delivery time and manages retry backoff.
     /// Messages that advance state then call `pump` to update scheduling and
     /// output; obsolete worker completions are ignored.
+    // A root span identifies the receiving processor without accumulating span
+    // ancestry as worker completions and portfolio snapshots circulate.
+    #[tracing::instrument(name = "processor", parent = None, skip_all, fields(processor = %self.processor_name))]
     async fn handle(
         &self,
         myself: ActorRef<Self::Msg>,
@@ -852,6 +863,7 @@ where
     }
     /// Close admission and snapshot capacity so blocked senders can observe
     /// shutdown. Worker and timer tasks are aborted when their state is dropped.
+    #[tracing::instrument(name = "processor", parent = None, skip_all, fields(processor = %self.processor_name))]
     async fn post_stop(
         &self,
         _: ActorRef<Self::Msg>,

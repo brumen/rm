@@ -5,6 +5,7 @@ use crate::pricer::{PriceTrade, PricingMetric};
 use crate::processor_msg::TradeEvent;
 use futures::{stream, FutureExt, StreamExt};
 use std::sync::Arc;
+use tracing::Instrument;
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
@@ -65,7 +66,7 @@ where
                     Ok(result)
                 };
                 let result = if parallel {
-                    let mut task = AbortOnDrop(tokio::spawn(calculate));
+                    let mut task = AbortOnDrop(tokio::spawn(calculate.in_current_span()));
                     (&mut task.0)
                         .await
                         .unwrap_or_else(|e| Err(format!("Pricing task failed: {e}")))
