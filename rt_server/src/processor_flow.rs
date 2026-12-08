@@ -818,7 +818,7 @@ where
                                 .entry(event.id.clone())
                                 .and_modify(|v| *v = (*v).max(event.version))
                                 .or_insert(event.version);
-                            warn!(processor=%self.processor_name, trade=%event.id, version=event.version, %reason, "Trade not priced; retained for retry on a new market or metric set");
+                            warn!(processor=%self.processor_name, trade=%event.id, version=event.version, %reason, "Trade not priced; retained for retry on a new market or metric set.");
                         }
                     }
                 }
@@ -915,7 +915,10 @@ mod tests {
         async fn needs_recompute(&self, _: Arc<LETFMarketType>, _: Arc<LETFMarketType>) -> bool {
             true
         }
-        async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+        async fn price(
+            &self,
+            market: Arc<LETFMarketType>,
+        ) -> Result<f64, crate::pricer::MetricError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(blocked) = &self.blocked {
                 blocked.notified().await;
@@ -923,7 +926,13 @@ mod tests {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            Some(self.value * market.get(&LETFMarketTypes::Stock("stock".into())).await?)
+            let spot = market
+                .get(&LETFMarketTypes::Stock("stock".into()))
+                .await
+                .ok_or_else(|| {
+                    crate::pricer::MetricError::MissingMarket("Missing stock quote".into())
+                })?;
+            Ok(self.value * spot)
         }
         async fn pv01(&self, _: Arc<LETFMarketType>) -> PV01Results {
             PV01Results::new()

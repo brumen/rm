@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 use crate::market::MarketTypeT;
 use crate::markets::letf_market::{LETFMarketType, LETFMarketTypes};
 use crate::portfolio::{PV01Results, PortfolioType};
-use crate::pricer::{Decoder, HedgeTrade, PriceTrade};
+use crate::pricer::{Decoder, HedgeTrade, MetricError, PriceTrade};
 use crate::ref_deref::TryFromRef2;
 use crate::trade::{BaseTrade, TradeDirection, TradeReduce};
 use crate::trades::perp::PerpTrade;
@@ -70,13 +70,24 @@ impl PriceTrade<LETFMarketType> for LETFTrade {
         Some(0.)
     }
 
-    async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+    async fn price(&self, market: Arc<LETFMarketType>) -> Result<f64, MetricError> {
         let stock_v_real = market
             .get(&LETFMarketTypes::Stock(self.stock.clone())) // TODO: CHECK IF WE DONT NEED TO CLONE HERE!!!
-            .await?;
+            .await
+            .ok_or_else(|| {
+                MetricError::MissingMarket(format!(
+                    "Missing stock quote for {} (trade {})",
+                    self.stock, self.trade_id
+                ))
+            })?;
 
-        self.stock_value
-            .map(|initial_stock| self.beta * self.amount * (stock_v_real / initial_stock - 1.))
+        let initial_stock = self.stock_value.ok_or_else(|| {
+            MetricError::Calculation(format!(
+                "Missing initial stock value for {} (trade {})",
+                self.stock, self.trade_id
+            ))
+        })?;
+        Ok(self.beta * self.amount * (stock_v_real / initial_stock - 1.))
     }
 
     async fn pv01(&self, market: Arc<LETFMarketType>) -> PV01Results {
@@ -179,12 +190,18 @@ impl PriceTrade<LETFMarketType> for Future {
         self.initial_val
     }
 
-    async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+    async fn price(&self, market: Arc<LETFMarketType>) -> Result<f64, MetricError> {
         let stock = market
             .get(&LETFMarketTypes::Stock(self.stock.clone()))
-            .await?;
+            .await
+            .ok_or_else(|| {
+                MetricError::MissingMarket(format!(
+                    "Missing stock quote for {} (trade {})",
+                    self.stock, self.trade_id
+                ))
+            })?;
 
-        Some(stock * self.amount)
+        Ok(stock * self.amount)
     }
 
     async fn pv01(&self, _market: Arc<LETFMarketType>) -> PV01Results {
@@ -235,8 +252,8 @@ impl PriceTrade<LETFMarketType> for Cash {
         Some(self.amount)
     }
 
-    async fn price(&self, _market: Arc<LETFMarketType>) -> Option<f64> {
-        Some(self.amount)
+    async fn price(&self, _market: Arc<LETFMarketType>) -> Result<f64, MetricError> {
+        Ok(self.amount)
     }
 
     async fn pv01(&self, _market: Arc<LETFMarketType>) -> PV01Results {
@@ -370,16 +387,9 @@ impl PriceTrade<LETFMarketType> for TradeTypes {
         }
     }
 
-    async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+    async fn price(&self, market: Arc<LETFMarketType>) -> Result<f64, MetricError> {
         match self {
-            TradeTypes::LETF(letf_trade) => match letf_trade.stock_value {
-                None => None,
-                Some(initial_value) => {
-                    let mut letf_new = letf_trade.clone();
-                    letf_new.stock_value = Some(initial_value); // TODO: CHECK HERE
-                    letf_new.price(market).await
-                }
-            },
+            TradeTypes::LETF(letf_trade) => letf_trade.price(market).await,
             TradeTypes::Cash(letf_cash) => letf_cash.price(market).await,
             TradeTypes::Future(letf_fut) => letf_fut.price(market).await,
             TradeTypes::Perp(perp_trade) => perp_trade.price(market).await,

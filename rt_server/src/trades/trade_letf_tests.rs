@@ -151,7 +151,7 @@ async fn letf_requires_both_a_spot_quote_and_an_initial_stock_value() {
         (missing_basis.clone(), market(Some(120.0))),
         (missing_basis, market(None)),
     ] {
-        assert_eq!(trade.price(market.clone()).await, None);
+        assert!(trade.price(market.clone()).await.is_err());
         assert!(trade.pv01(market).await.is_empty());
     }
 }
@@ -250,7 +250,7 @@ async fn future_price_uses_signed_quantity_and_does_not_require_initial_pv() {
         };
         assert_eq!(trade.initial_pv().await, None);
         assert_close(trade.price(market(Some(120.0))).await.unwrap(), expected);
-        assert_eq!(trade.price(market(None)).await, None);
+        assert!(trade.price(market(None)).await.is_err());
     }
     assert_eq!(future().initial_pv().await, Some(200.0));
 }
@@ -267,9 +267,9 @@ async fn future_pv01_is_quantity_even_without_a_market_quote() {
 async fn future_pnl_requires_initial_pv_and_subtracts_it_from_current_value() {
     let mut trade = future();
     assert_close(trade.pnl(market(Some(120.0))).await.unwrap(), 40.0);
-    assert_eq!(trade.pnl(market(None)).await, None);
+    assert!(trade.pnl(market(None)).await.is_err());
     trade.initial_val = None;
-    assert_eq!(trade.pnl(market(Some(120.0))).await, None);
+    assert!(trade.pnl(market(Some(120.0))).await.is_err());
 }
 
 #[test]
@@ -298,8 +298,8 @@ async fn cash_has_constant_value_zero_pnl_and_no_market_exposure() {
         let mut trade = Cash { amount, ..cash() };
         assert_eq!(trade.initial_pv().await, Some(amount));
         for snapshot in [market(None), complete_market()] {
-            assert_eq!(trade.price(snapshot.clone()).await, Some(amount));
-            assert_eq!(trade.pnl(snapshot.clone()).await, Some(0.0));
+            assert_eq!(trade.price(snapshot.clone()).await, Ok(amount));
+            assert_eq!(trade.pnl(snapshot.clone()).await, Ok(0.0));
             assert!(trade.pv01(snapshot).await.is_empty());
         }
         assert!(!trade.needs_recompute(market(None), complete_market()).await);
@@ -477,24 +477,24 @@ async fn trade_types_propagate_missing_quotes_and_initial_values() {
         if matches!(trade, TradeTypes::Cash(_)) {
             continue;
         }
-        assert_eq!(trade.price(market(None)).await, None, "{trade:?}");
+        assert!(trade.price(market(None)).await.is_err());
     }
     let letf = TradeTypes::LETF(LETFTrade {
         stock_value: None,
         ..letf()
     });
-    assert_eq!(letf.price(complete_market()).await, None);
+    assert!(letf.price(complete_market()).await.is_err());
     assert!(letf.pv01(complete_market()).await.is_empty());
     let perp = TradeTypes::Perp(perp());
-    assert_eq!(perp.price(market(Some(120.0))).await, None);
+    assert!(perp.price(market(Some(120.0))).await.is_err());
     assert!(perp.pv01(market(Some(120.0))).await.is_empty());
     let mut future = TradeTypes::Future(Future {
         initial_val: None,
         ..future()
     });
     assert_eq!(future.initial_pv().await, None);
-    assert_eq!(future.pnl(complete_market()).await, None);
-    assert_eq!(future.price(complete_market()).await, Some(240.0));
+    assert!(future.pnl(complete_market()).await.is_err());
+    assert_eq!(future.price(complete_market()).await, Ok(240.0));
 }
 
 #[tokio::test]
@@ -580,7 +580,7 @@ async fn trade_types_metrics_use_trade_ids_for_values_and_asset_names_for_risk()
 }
 
 #[tokio::test]
-async fn trade_types_report_missing_scalar_metrics_as_calculation_errors() {
+async fn trade_types_report_missing_scalar_markets_as_missing_market_errors() {
     for mut trade in trades() {
         if matches!(trade, TradeTypes::Cash(_)) {
             continue;
@@ -591,7 +591,7 @@ async fn trade_types_report_missing_scalar_metrics_as_calculation_errors() {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(error, MetricError::Calculation(ref message) if message.contains(&trade.id()) && message.contains(metric.as_str()))
+                matches!(error, MetricError::MissingMarket(ref message) if message.contains(&trade.id()) && message.contains(metric.as_str()))
             );
         }
     }
@@ -690,4 +690,109 @@ fn malformed_or_incomplete_trade_payloads_are_rejected() {
     for bytes in [b"not json".as_slice(), b"{", b"\xff"] {
         assert!(serde_json::from_slice::<TradeTypes>(bytes).is_err());
     }
+}
+
+#[tokio::test]
+async fn pricing_errors_identify_missing_data_and_survive_metric_and_pnl_calls() {
+    for (mut trade, snapshot, reason) in [
+        (
+            TradeTypes::LETF(letf()),
+            market(None),
+            "Missing stock quote",
+        ),
+        (
+            TradeTypes::LETF(LETFTrade {
+                stock_value: None,
+                ..letf()
+            }),
+            complete_market(),
+            "Missing initial stock value",
+        ),
+        (
+            TradeTypes::Future(future()),
+            market(None),
+            "Missing stock quote",
+        ),
+        (
+            TradeTypes::Perp(perp()),
+            market(None),
+            "Missing stock quote",
+        ),
+        (
+            TradeTypes::Perp(perp()),
+            market(Some(120.0)),
+            "Missing perpetual quote",
+        ),
+    ] {
+        let error = trade.price(snapshot.clone()).await.unwrap_err();
+        if reason == "Missing initial stock value" {
+            assert!(matches!(error, MetricError::Calculation(_)));
+        } else {
+            assert!(matches!(error, MetricError::MissingMarket(_)));
+        }
+        let message = error.to_string();
+        assert!(
+            message.contains(reason) && message.contains("AAPL") && message.contains(&trade.id()),
+            "{message}"
+        );
+        assert_eq!(trade.pnl(snapshot.clone()).await.unwrap_err(), error);
+        for metric in [PricingMetric::PV, PricingMetric::PnL] {
+            let metric_error = trade
+                .compute_metric(&metric, snapshot.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&metric_error),
+                std::mem::discriminant(&error)
+            );
+            let message = metric_error.to_string();
+            assert!(
+                message.contains(reason)
+                    && message.contains(&trade.id())
+                    && message.contains(metric.as_str()),
+                "{message}"
+            );
+        }
+    }
+    let mut no_initial_pv = Future {
+        initial_val: None,
+        ..future()
+    };
+    let message = no_initial_pv
+        .pnl(complete_market())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("Missing initial PV") && message.contains("future-1"));
+}
+
+#[tokio::test]
+async fn portfolio_pricing_reports_failed_constituents_instead_of_a_partial_total() {
+    use crate::trade::TradeRep;
+    let valid = TradeRep::from([TradeTypes::Cash(cash()), TradeTypes::Future(future())]);
+    assert_eq!(valid.price(complete_market()).await, Ok(290.0));
+    let empty = TradeRep::<TradeTypes>::default();
+    assert_eq!(empty.price(market(None)).await, Ok(0.0));
+    let invalid = TradeRep::from([TradeTypes::Cash(cash()), TradeTypes::LETF(letf())]);
+    let error = invalid.price(market(None)).await.unwrap_err();
+    assert!(matches!(error, MetricError::MissingMarket(_)));
+    let message = error.to_string();
+    assert!(
+        message.contains("100")
+            && message.contains("Missing stock quote")
+            && message.contains("AAPL")
+    );
+}
+
+crate::extend_trade!(TradeWithPreviousPv, TradeTypes);
+
+#[tokio::test]
+async fn previous_pv_wrapper_propagates_errors_and_updates_only_after_success() {
+    let mut trade = TradeWithPreviousPv::new(TradeTypes::LETF(letf()), Some(0.0));
+    let error = trade.price(market(None)).await.unwrap_err();
+    assert_eq!(trade.pnl(market(None)).await.unwrap_err(), error);
+    assert_eq!(trade.prev_pv, Some(0.0));
+    assert_close(trade.pnl(complete_market()).await.unwrap(), 6.0);
+    assert_close(trade.prev_pv.unwrap(), 6.0);
+    assert_eq!(trade.pnl(complete_market()).await, Ok(0.0));
 }

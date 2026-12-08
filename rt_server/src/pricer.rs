@@ -43,12 +43,24 @@ impl ToBytes for PricingMetric {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MetricError {
+    /// A quote required to price the trade is unavailable in the market.
+    #[error("Missing market: {0}")]
+    MissingMarket(String),
     #[error("Unsupported metric: {0}")]
     UnsupportedMetric(String),
     #[error("Metric calculation failed: {0}")]
     Calculation(String),
+}
+
+impl MetricError {
+    fn with_context(self, context: String) -> Self {
+        match self {
+            Self::MissingMarket(reason) => Self::MissingMarket(format!("{context}: {reason}")),
+            error => Self::Calculation(format!("{context}: {error}")),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,19 +164,18 @@ where
     where
         Self: Send;
     async fn needs_recompute(&self, market_old: Arc<MT>, market_new: Arc<MT>) -> bool; // whether the trade needs recompute on the new market
-    async fn price(&self, market: Arc<MT>) -> Option<f64>;
+    /// Price the trade, preserving the reason when required pricing data is missing.
+    async fn price(&self, market: Arc<MT>) -> Result<f64, MetricError>;
     // TODO: pv01 has to be changed to return Option<PV01Results>
     async fn pv01(&self, market: Arc<MT>) -> PV01Results;
-    async fn pnl(&mut self, market: Arc<MT>) -> Option<f64> {
-        let initial_pv_val = self.initial_pv().await?;
+    async fn pnl(&mut self, market: Arc<MT>) -> Result<f64, MetricError> {
+        let initial_pv_val = self.initial_pv().await.ok_or_else(|| {
+            MetricError::Calculation(format!("Missing initial PV for trade {}", self.id()))
+        })?;
         let curr_price = self.price(market).await?;
-        let _ = self.update_prev_pv(Some(curr_price));
+        self.update_prev_pv(Some(curr_price)).await;
         let pnl = curr_price - initial_pv_val;
-        Some(pnl)
-        // let pnl = self
-        //     .price(market)
-        //     .await
-        //     .map(|curr_price| curr_price - initial_pv_val);
+        Ok(pnl)
     }
     async fn update_prev_pv(&mut self, _new_market_val: Option<f64>) {}
 
@@ -185,7 +196,7 @@ where
         };
         scalar
             .map(|value| PortfolioType::from([(self.id(), value)]))
-            .ok_or_else(|| MetricError::Calculation(format!("No {metric} price for {}", self.id())))
+            .map_err(|error| error.with_context(format!("{metric} for {}", self.id())))
     }
 
     /// Override for additional Rust-defined metrics. Return an empty map only
@@ -295,7 +306,7 @@ where
         Some(portf_val)
     }
 
-    async fn price(&self, market: Arc<MT>) -> Option<f64> {
+    async fn price(&self, market: Arc<MT>) -> Result<f64, MetricError> {
         let mut portf_val = 0.;
         let mut trades_owned = vec![];
         self.iter_async(|_, v| {
@@ -305,15 +316,13 @@ where
         .await;
 
         for trade in trades_owned.iter() {
-            match trade.price(market.clone()).await {
-                Some(tv) => portf_val += tv,
-                None => {
-                    warn!("Could not initial_pv of {:?}", trade.id());
-                }
-            };
+            portf_val += trade
+                .price(market.clone())
+                .await
+                .map_err(|error| error.with_context(format!("Trade {}", trade.id())))?;
         }
 
-        Some(portf_val)
+        Ok(portf_val)
     }
 
     async fn pv01(&self, market: Arc<MT>) -> PV01Results {

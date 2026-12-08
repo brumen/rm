@@ -34,5 +34,5 @@ async fn test_pricing() {
         .insert(LETFMarketTypes::Stock("AAPL".to_string()), 30.);
 
     let letf_price = letf.price(l1).await;
-    assert_eq!(letf_price, Some(42.));
+    assert_eq!(letf_price, Ok(42.));
 }

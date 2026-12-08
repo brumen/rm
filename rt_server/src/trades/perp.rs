@@ -8,7 +8,7 @@ use tracing::{debug, error};
 use crate::market::MarketTypeT;
 use crate::markets::letf_market::{LETFMarketType, LETFMarketTypes};
 use crate::portfolio::{PV01Results, PortfolioType};
-use crate::pricer::PriceTrade;
+use crate::pricer::{MetricError, PriceTrade};
 use crate::trade::{BaseTrade, TradeDirection};
 
 /// A simple perpetual swap trade priced off an underlying spot (from `LETFMarketType`),
@@ -78,13 +78,25 @@ impl PriceTrade<LETFMarketType> for PerpTrade {
     }
 
     // computes the mark price of the perp swap.
-    async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+    async fn price(&self, market: Arc<LETFMarketType>) -> Result<f64, MetricError> {
         let underlying_price = market
             .get(&LETFMarketTypes::Stock(self.underlying.clone()))
-            .await?;
+            .await
+            .ok_or_else(|| {
+                MetricError::MissingMarket(format!(
+                    "Missing stock quote for {} (trade {})",
+                    self.underlying, self.trade_id
+                ))
+            })?;
         let perp_price = market
             .get(&LETFMarketTypes::Perp(self.underlying.clone()))
-            .await?;
+            .await
+            .ok_or_else(|| {
+                MetricError::MissingMarket(format!(
+                    "Missing perpetual quote for {} (trade {})",
+                    self.underlying, self.trade_id
+                ))
+            })?;
 
         let numerator = (underlying_price - perp_price).abs();
         let pi = numerator / underlying_price;
@@ -93,7 +105,7 @@ impl PriceTrade<LETFMarketType> for PerpTrade {
         let funding_basis = interest * 1.; // 1 is funding interval hours. TO BE CORRECTED LATER.
         let mark_price = underlying_price * (1. + funding_basis) * self.amount;
 
-        Some(mark_price)
+        Ok(mark_price)
     }
 
     async fn pv01(&self, market: Arc<LETFMarketType>) -> PV01Results {
@@ -111,16 +123,16 @@ impl PriceTrade<LETFMarketType> for PerpTrade {
                 );
                 PV01Results::new()
             }
-            (_, None) => {
+            (_, Err(reason)) => {
                 error!(
-                    "pv01: PerpTrade: missing perp price for {:?} from {:?}. Market has assets: {:?}",
+                    "pv01: PerpTrade: pricing failed for {:?} from {:?}. Market has assets: {:?}. Reason: {}",
                     self.underlying,
                     market.market_name(),
-                    market.stock_names()
+                    market.stock_names(), reason
                 );
                 PV01Results::new()
             }
-            (Some(real_spot), Some(real_mark)) => {
+            (Some(real_spot), Ok(real_mark)) => {
                 let mut pv01_result = PV01Results::new();
                 let _ = pv01_result.insert(
                     self.trade_id.clone(),

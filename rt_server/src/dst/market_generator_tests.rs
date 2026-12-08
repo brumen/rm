@@ -337,7 +337,7 @@ async fn generated_quotes_and_positions_can_price_both_stocks_with_the_real_trad
                 (5 + (round * 2 + if stock == "AAPL" { 0 } else { 1 }) * 5).to_string()
             );
             // Capturing the current stock as basis makes a new LETF start at par.
-            assert_eq!(trade.price(market.clone()).await, Some(0.0));
+            assert_eq!(trade.price(market.clone()).await, Ok(0.0));
             assert!(!trade.pv01(market.clone()).await.is_empty());
         }
         broker.advance(1).unwrap();

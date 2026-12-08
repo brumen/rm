@@ -189,11 +189,11 @@ async fn price_handler(
     };
 
     match trade_entry.price(market).await {
-        None => format!(
-            "ERROR: price returned None for trade_id='{}' market='{}'",
-            trade_id, market_name
+        Err(reason) => format!(
+            "ERROR: pricing failed for trade_id='{}' market='{}': {}",
+            trade_id, market_name, reason
         ),
-        Some(px) => format!(
+        Ok(px) => format!(
             "OK: trade_id='{}' market='{}' price={}",
             trade_id, market_name, px
         ),

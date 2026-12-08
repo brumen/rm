@@ -84,7 +84,10 @@ macro_rules! extend_trade {
                 self.prev_pv
             }
 
-            async fn price(&self, market: Arc<LETFMarketType>) -> Option<f64> {
+            async fn price(
+                &self,
+                market: Arc<LETFMarketType>,
+            ) -> Result<f64, $crate::pricer::MetricError> {
                 self.trade.price(market).await
             }
             async fn pv01(&self, market: Arc<LETFMarketType>) -> PV01Results {
