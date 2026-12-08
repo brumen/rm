@@ -380,14 +380,26 @@ where
     fn accept_snapshot(&self, state: &mut ProcessorState<T, MT>, update: PortfolioUpdate<T, MT>) {
         // if update is behind state.upstream, dont do anything.
         if update.sequence <= state.upstream_sequence {
+            info!(
+                "Portfolio snapshot received has lower sequence than the current one ({} < {})",
+                update.sequence, state.upstream_sequence,
+            );
             return;
         }
 
         // otherwise update the upstream_sequence
+        info!(
+            "Portfolio update considered at sequence nb. {}",
+            update.sequence
+        );
         state.upstream_sequence = update.sequence;
 
         // TODO: if update.metrics != state metrics...
         if update.metrics != state.metrics || state.metrics.is_empty() {
+            warn!(
+                "Metrics mismatch: local = {:?}, update = {:?}",
+                state.metrics, update.metrics
+            );
             return;
         }
         // Measure all comparable portfolios, including rejected ones.
@@ -415,7 +427,11 @@ where
         state.local_ahead = missing.iter().map(|e| e.id.clone()).collect();
         // we accept the updated pricing in the current portfolio if we are less that NTP_ALLOW_BEHIND.
         if self.role == Role::Current && missing.len() >= NTP_ALLOW_BEHIND {
-            debug!(processor=%self.processor_name, missing=missing.len(), "Portfolio rejected; adaptive pacing will let upstream catch up");
+            info!(
+                processor=%self.processor_name,
+                missing=missing.len(),
+                "Portfolio rejected; adaptive pacing will let upstream catch up"
+            );
             return;
         }
         // Cancel obsolete work. Its input events remain pending until a matching
@@ -451,6 +467,8 @@ where
             }
             state.install(priced);
         }
+        info!("Portfolio State updated w/ the newest portfolio update.");
+
         // Retry versions acknowledged as failed on the previous market. Ordinary
         // pending deliveries stay paced; they are not reconciliation repairs.
         if !(self.role == Role::Current && self.operating_mode == RTOperatingMode::SingleBuffer) {
