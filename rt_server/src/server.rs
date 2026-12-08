@@ -25,10 +25,10 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
-// Show the innermost span and retain the owning processor's identity.
-struct InnermostSpanFormat;
+// Show the complete event span path, including fields, from root to leaf.
+struct FullSpanFormat;
 
-impl<S, N> FormatEvent<S, N> for InnermostSpanFormat
+impl<S, N> FormatEvent<S, N> for FullSpanFormat
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
     N: for<'writer> FormatFields<'writer> + 'static,
@@ -67,27 +67,19 @@ where
             metadata.target()
         )?;
 
-        if let Some(span) = ctx.parent_span() {
-            if span.name() != "processor" {
-                if let Some(processor) = span.scope().find(|span| span.name() == "processor") {
-                    let extensions = processor.extensions();
-                    if let Some(fields) = extensions.get::<FormattedFields<N>>() {
-                        if !fields.is_empty() {
-                            write!(writer, "{fields}: ")?;
-                        }
+        if let Some(scope) = ctx.event_scope() {
+            for span in scope.from_root() {
+                write!(writer, "{bold}{}{reset}", span.name())?;
+
+                let extensions = span.extensions();
+                if let Some(fields) = extensions.get::<FormattedFields<N>>() {
+                    if !fields.is_empty() {
+                        write!(writer, "{{{fields}}}")?;
                     }
                 }
-            }
-            write!(writer, "{bold}{}{reset}", span.name())?;
 
-            let extensions = span.extensions();
-            if let Some(fields) = extensions.get::<FormattedFields<N>>() {
-                if !fields.is_empty() {
-                    write!(writer, "{{{fields}}}")?;
-                }
+                write!(writer, ": ")?;
             }
-
-            write!(writer, ": ")?;
         }
 
         ctx.format_fields(writer.by_ref(), event)?;
@@ -160,9 +152,7 @@ pub async fn run_all() {
 
     tracing_subscriber::fmt()
         .with_env_filter(initial_filter)
-        .event_format(InnermostSpanFormat)
-        //.compact() // Focuses on the current span/target
-        //.with_target(true)
+        .event_format(FullSpanFormat)
         .init();
 
     // this below is enabled if you want to reload and all.
@@ -304,12 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn tracing_retains_processor_through_nested_spans_and_spawned_tasks() {
+    fn tracing_prints_full_span_path_through_spawned_tasks() {
         let buffer = LogBuffer::default();
         let writer = buffer.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .event_format(InnermostSpanFormat)
+            .event_format(FullSpanFormat)
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
@@ -327,7 +317,7 @@ mod tests {
                                     .instrument(tracing::info_span!("compute_metric"))
                                     .await;
                             }
-                            .in_current_span(),
+                            .instrument(tracing::info_span!("price_batch", batch = 7)),
                         )
                         .await
                         .unwrap();
@@ -335,6 +325,10 @@ mod tests {
                     .instrument(tracing::info_span!(parent: None, "processor", processor = name))
                     .await;
                 }
+                let processor =
+                    tracing::info_span!(parent: None, "processor", processor = "explicit");
+                let pricing = tracing::info_span!(parent: &processor, "pricing");
+                info!(parent: &pricing, "explicit parent");
                 info!("outside processor");
             });
         });
@@ -345,10 +339,14 @@ mod tests {
                 "{output}"
             );
             assert!(
-                output.contains(&format!("processor=\"{name}\": compute_metric: priced")),
+                output.contains(&format!("processor{{processor=\"{name}\"}}: price_batch{{batch=7}}: compute_metric: priced")),
                 "{output}"
             );
         }
+        assert!(
+            output.contains("processor{processor=\"explicit\"}: pricing: explicit parent"),
+            "{output}"
+        );
         let outside = output
             .lines()
             .find(|line| line.contains("outside processor"))
