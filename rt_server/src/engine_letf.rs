@@ -96,8 +96,9 @@ where
         endpoints.push(middle);
         handles.push(task);
     }
+    let incoming_name = format!("{topic}::processor_new");
     let (incoming, task, distribution) = spawn_processor(
-        format!("{topic}::processor_new"),
+        incoming_name.clone(),
         Role::New,
         Some(below),
         None,
@@ -118,6 +119,7 @@ where
     // A slow current processor cannot withhold the prefix upstream needs to catch up.
     endpoints.reverse();
     let market_producer = MarketProducer {
+        processor_name: incoming_name,
         pricing_options: mp,
         mkt_listener: Arc::new(connect_with_retries_rd(
             &kafka_params.kafka_server,
