@@ -7,6 +7,9 @@
 mod broker;
 mod market_generator;
 
+#[cfg(test)]
+mod server_example;
+
 pub use broker::{
     Broker, BrokerError, ConsumerConfig, ConsumerId, Location, OffsetReset, Record, SendFault,
     SendRecord, Tick,

@@ -7,12 +7,98 @@ orders operations, and advances virtual time. Repeating that schedule reproduces
 deliveries, faults, offsets, and the complete broker state. Clone the broker to
 checkpoint a simulation, including queued faults.
 
-This is the first DST component. The production entry point still uses Kafka.
-This model does not implement the Kafka wire protocol and cannot be supplied as
-a bootstrap address to `rdkafka`. A subsequent step can introduce transport
-interfaces for ingress and publication and drive those interfaces from the DST
-harness. The server also has real clocks, UUIDs, actor scheduling, and pricing
-I/O to control before a complete server run is deterministic.
+The production entry point still uses Kafka. This model does not implement the
+Kafka wire protocol and cannot be supplied as a bootstrap address to `rdkafka`.
+The server example below connects the real pricing actors through simulated
+ingress and the existing publication interface. The server still has real
+clocks, UUIDs, actor scheduling, and pricing I/O to control before a complete
+`run_all()` run is deterministic.
+
+## Runnable server pipeline example
+
+From `rt_server` (or `rt_server/src`), run:
+
+```sh
+cargo test --lib dst::server_example -- --nocapture
+```
+
+[`server_example.rs`](server_example.rs) runs this pipeline without Kafka or a
+`.env` file:
+
+```text
+LetfMarketGenerator -> Broker -> simulated quote/trade ingress
+                                      |
+                                real New actor
+                                      | portfolio snapshots
+                                real Current actor
+                                      | SimPublisher
+                                    Broker (letf.risk)
+```
+
+It creates AAPL and NVDA positions on their initial quotes, then reprices them
+as the seeded quotes move. It uses the production actors, sequential batch
+pricer, admission permits, snapshot adoption, and publication retry policy.
+The original replay example runs Current in single-buffer mode, adopting New's
+calculated snapshots; the focused examples below also cover double-buffer mode. Results
+use the production metric-key/JSON-value format, with map keys sorted for stable
+wire bytes. Every successful portfolio is checked against an independent LETF
+PV and PV01 formula.
+
+The schedule delays a quote until tick 10 and rejects the next results send.
+The Current actor retains the portfolio and retries after its actual 200 ms
+backoff, at tick 210. The harness also checks that restarting the trade consumer
+resumes after the admitted positions. The test prints the results, compares two
+seed-42 runs for identical complete broker state (including result bytes,
+timestamps, and committed offsets), and verifies that seed 43 changes results.
+
+One tick is one millisecond in this example. Tokio's test clock is paused on a
+single-thread runtime; the harness advances it together with the broker clock.
+Each input step waits for actor completion while keeping the runtime runnable,
+so Tokio cannot automatically advance time during those waits. Stable market
+names replace UUIDs. Diagnostics that read UTC, HTTP endpoints, post-processors,
+and `run_all()` are outside this example. This serialized scenario does not
+provide a general deterministic executor for arbitrary concurrent actor inputs.
+
+### Focused New → Current examples
+
+Four additional tests use explicit inputs through the same simulated broker and
+real actors. Each uses an AAPL LETF position with trade ID `5`, quantity 10,
+beta 2, and initial stock basis 50, unless a step replaces the quantity.
+The expected values follow:
+
+```text
+PV = beta * quantity * (spot / initial_basis - 1)
+PV01[AAPL] = beta * quantity / initial_basis
+```
+
+Here PV01 is the existing LETF implementation's stock exposure, not a scaled
+one-basis-point price change. Numeric assertions allow JSON rounding; the
+original seeded replay test still compares exact broker state and wire bytes.
+
+| Test | Input schedule | Expected result and actor evidence |
+| --- | --- | --- |
+| `trades_wait_for_market_then_current_adopts_new_results` | Admit the trade before any market; then publish spot 55. | Before quotes, both actors retain an admission permit and publish nothing. New prices once, Current receives one portfolio snapshot and publishes PV ≈ 2 / PV01 ≈ 0.4. Current has zero local pricing completions; both admission permits return. |
+| `trade_replacement_and_duplicate_delivery_do_not_double_count` | At spot 55, deliver quantities 10, 20, then the identical quantity-20 payload again under the same trade ID. | PV moves 2 → 4 → 4; PV01 moves 0.4 → 0.8 → 0.8. Three ingress records advance offsets but represent one position. New prices each version; Current adopts snapshots without local pricing. |
+| `quote_burst_coalesces_before_new_reprices_and_current_adopts` | Price the trade at 50, then offer quotes 55 and 60 without yielding to the actors between them. | Both raw updates remain in the broker. New's one-slot mailbox produces one market notification and one repricing job. Current adopts one additional snapshot and publishes PV ≈ 4 / PV01 ≈ 0.4, with no intermediate PV ≈ 2 publication. |
+| `double_buffer_current_prices_while_new_snapshot_waits_then_adopts` | Bootstrap spot 50 in double-buffer mode; hold the snapshot semaphore; admit the trade; release the semaphore; then publish spot 60. | Current prices locally on its accepted spot 50 while New's snapshot delivery waits. Releasing delivery preserves PV = 0 / PV01 ≈ 0.4 without double-counting. New's refresh at 60 then reaches Current as PV ≈ 4 / PV01 ≈ 0.4. Current has exactly one local pricing completion throughout. |
+
+Each test emits a short labeled trace with `--nocapture`. Run them individually
+from `rt_server` or `rt_server/src`:
+
+```sh
+cargo test --lib dst::server_example::trades_wait_for_market_then_current_adopts_new_results -- --nocapture
+cargo test --lib dst::server_example::trade_replacement_and_duplicate_delivery_do_not_double_count -- --nocapture
+cargo test --lib dst::server_example::quote_burst_coalesces_before_new_reprices_and_current_adopts -- --nocapture
+cargo test --lib dst::server_example::double_buffer_current_prices_while_new_snapshot_waits_then_adopts -- --nocapture
+```
+
+These tests observe New's `PricingDone` messages, Current's
+`NewTradePortfolio` receipts and local `PricingDone` messages, published records,
+and admission permits. The double-buffer example holds the existing snapshot
+semaphore to delay forwarding; it does not replace the actors or inject fabricated
+pricing results. The gate is a controlled test schedule, not a production pause API.
+All four use the paused clock, sequential pricing, and explicit completion
+barriers, and stop both actors on successful completion.
 
 ## Example: trade admission and restart
 
